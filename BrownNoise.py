@@ -1,64 +1,51 @@
 import numpy as np
 from scipy.io import wavfile
-from scipy.signal import butter, sosfilt
 
 sample_rate = 44100
-duration_sec = 60
+duration_sec = 180  # 3-minute master
 num_samples = sample_rate * duration_sec
 
-# 1. Generate Extra Samples for Seamless Swapping
-extra_sec = 4
-total_samples = sample_rate * (duration_sec + extra_sec)
-white_l = np.random.normal(0, 1, total_samples)
-white_r = np.random.normal(0, 1, total_samples)
+# Ensure even number of samples for symmetric FFT
+if num_samples % 2 != 0:
+    num_samples += 1
 
-# 2. Integrate into Pure Brownian Noise (-6dB/octave slope)
-alpha = 0.997
-brown_l = np.zeros(total_samples)
-brown_r = np.zeros(total_samples)
+# 1. Frequency bins setup
+freqs = np.fft.rfftfreq(num_samples, d=1.0 / sample_rate)
 
-for i in range(1, total_samples):
-    brown_l[i] = white_l[i] + alpha * brown_l[i - 1]
-    brown_r[i] = white_r[i] + alpha * brown_r[i - 1]
+# 2. Amplitude response: Brownian (1/f) with steep low-pass at 400Hz and high-pass at 40Hz
+amplitude = np.zeros_like(freqs)
 
-# 3. High-Pass Filter at 40 Hz (Removes DC offset & sub-bass mud)
-sos_hp = butter(2, 40, btype='highpass', fs=sample_rate, output='sos')
-brown_l = sosfilt(sos_hp, brown_l)
-brown_r = sosfilt(sos_hp, brown_r)
+# Active band: 40 Hz to 400 Hz
+valid_idx = (freqs >= 40) & (freqs <= 400)
+amplitude[valid_idx] = 1.0 / (freqs[valid_idx] ** 1.0)
 
-# 4. Low-Pass Filter at 450 Hz (Eliminates all high hiss/static)
-sos_lp = butter(4, 450, btype='lowpass', fs=sample_rate, output='sos')
-brown_l = sosfilt(sos_lp, brown_l)
-brown_r = sosfilt(sos_lp, brown_r)
+# Smooth cosine roll-off at boundaries to prevent edge artifacts
+hp_rolloff = (freqs >= 20) & (freqs < 40)
+amplitude[hp_rolloff] = (0.5 - 0.5 * np.cos(np.pi * (freqs[hp_rolloff] - 20) / 20.0)) / (40.0 ** 1.0)
 
-# 5. Guaranteed Seamless Loop via Half-Swap & Equal-Power Crossfade
-half = num_samples // 2
-crossfade_len = int(sample_rate * 3.0)  # 3-second smooth blend
+lp_rolloff = (freqs > 400) & (freqs <= 460)
+amplitude[lp_rolloff] = (0.5 + 0.5 * np.cos(np.pi * (freqs[lp_rolloff] - 400) / 60.0)) / (freqs[lp_rolloff] ** 1.0)
 
-# Linear/Cosine equal-power crossfade curves
-t = np.linspace(0, np.pi / 2, crossfade_len)
-fade_out = np.cos(t)
-fade_in = np.sin(t)
+# 3. Generate independent random phases for Left and Right channels
+phases_l = np.random.uniform(0, 2 * np.pi, len(freqs))
+phases_r = np.random.uniform(0, 2 * np.pi, len(freqs))
 
-# Create continuous seamless buffer
-loop_l = np.zeros(num_samples)
-loop_r = np.zeros(num_samples)
+# Keep DC and Nyquist real
+phases_l[0] = phases_r[0] = 0
+phases_l[-1] = phases_r[-1] = 0
 
-# Place first half and second half swapped
-loop_l[:half] = brown_l[half:2*half]
-loop_r[:half] = brown_r[half:2*half]
+# 4. Construct Complex Spectrum
+spec_l = amplitude * np.exp(1j * phases_l)
+spec_r = amplitude * np.exp(1j * phases_r)
 
-loop_l[half:] = brown_l[:half]
-loop_r[half:] = brown_r[:half]
+# 5. Inverse FFT (Inherently periodic -> zero seam at loop boundary)
+audio_l = np.fft.irfft(spec_l, n=num_samples)
+audio_r = np.fft.irfft(spec_r, n=num_samples)
 
-# Crossfade the boundary where ends meet
-loop_l[:crossfade_len] = loop_l[:crossfade_len] * fade_in + brown_l[2*half:2*half+crossfade_len] * fade_out
-loop_r[:crossfade_len] = loop_r[:crossfade_len] * fade_in + brown_r[2*half:2*half+crossfade_len] * fade_out
-
-# 6. Normalize Volume to -0.5 dB
-stereo = np.column_stack((loop_l, loop_r))
+# 6. Normalize peak amplitude to -0.5 dB
+stereo = np.column_stack((audio_l, audio_r))
 stereo = stereo / np.max(np.abs(stereo)) * 0.94
 
-# 7. Write clean 16-bit WAV
+# 7. Save 16-bit WAV
 wavfile.write("brown_noise.wav", sample_rate, (stereo * 32767).astype(np.int16))
-print("100% Seamless Gapless Brown Noise generated successfully!")
+print("Periodic FFT Brown Noise generated — 100% gapless.")
